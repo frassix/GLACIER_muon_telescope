@@ -218,6 +218,17 @@ bool waitForNTP(unsigned long timeoutMs) {
     return false;
 }
 
+int Publisher_mqtt::getNTPUnix() {
+    if(!waitForNTP(50)) {
+        return 0;
+    }
+    #if DEBUG == 1
+        Serial.println("mqtt: ntp time unix: " + String(WiFi.getTime()));
+    #endif
+    auto unixTime = WiFi.getTime();
+    return unixTime;
+}
+
 
 ////////////////////////
 // RTC DS1307 section //
@@ -602,6 +613,12 @@ bool syncRTCirq() {
 
 // connect to MQTT broker
 bool connectToMQTT() {
+    // Force the underlying WiFi socket to time out after 5 seconds
+    wifiClient.setTimeout(15000);
+
+    // Set MQTT keepAlive to 15 seconds, cleanSession true, timeout 5000ms
+    mqtt.setOptions(60, true, 15000);
+
     // Connect to the MQTT broker
     mqtt.begin(MQTT_BROKER_ADRRESS, MQTT_PORT, wifiClient);
 

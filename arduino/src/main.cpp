@@ -7,20 +7,21 @@
 #include <Adafruit_Sensor.h>
 #include <DHT.h>
 #include <DHT_U.h>
+#include <ctime>
 
 #include "sensor.h" 
 #include "tempSensor.h"
 #include "muonSensor.h"
 #include "publisher_mqtt.h"
 #include "sdcard.h"
+#include "clock_internal.hpp"
 
 
 // constants here:
 #define DHTTYPE DHT22         // DHT 22 (AM2302)
 
 // FUNCTION DECLARATIONS HERE:
-int freeRam(); // DELETE 
-void display_freeram(); // DELETE
+// int freeRam(); // DELETE 
 static bool retryInit(const char* name, std::function<bool()> initFn, uint8_t maxRetries = 3, uint16_t retryDelayMs = 2000);
 
 //
@@ -36,6 +37,8 @@ DHT_Unified dht22(DHT22PIN, DHTTYPE);
 sensors_event_t event;
 // MQTT publisher object
 Publisher_mqtt publisher("glacier-sasso/send","glacier-sasso/receive");
+// internal clock
+Clock_internal intclk;
 //muon sensor object
 muonSensor muon(2, MUONCOINCIDENCEPIN, "muon-detector-v1", false);
 // SD card object
@@ -78,9 +81,11 @@ void setup() {
     Serial.println("setup: debug mode is ON");
     Serial.println("setup: Serial initialized at 115200 bps");
     #endif
+    logMessage["id"] = DEVICE_ID;
     logMessage["type"] = "log";
+    logMessage["timestamp"] = "00:00:00";                           // placeholder timestamp for setup log message
     logMessage["message"] = "Setup started";
-    
+    logMessage["version"] = VERSION;                                // include software version in log message
 
 
     // hardware init with retries
@@ -111,12 +116,28 @@ void setup() {
     status_publisher = retryInit("publisher", [&]() { return publisher.begin(); });
     logMessage["status_publisher"] = status_publisher;
 
+    intclk.begin();
+    intclk.sync(publisher.getNTPUnix());
+
     interrupts();  // enable interrupts from sensors
 
     delay(100);
  
     data_filename = publisher.getDate() + data_extension;
 
+    if(sd.readSend(data_filename, publisher)) { // send muon and temp log data
+            #if DEBUG == 1 
+            Serial.println("loop: current day data sent successfully.");
+            #endif
+
+            logMessage["current-day_data_sent"] = true;
+    } else {
+            #if DEBUG == 1 
+            Serial.println("loop: Failed to send current day data.");
+            #endif
+
+            logMessage["current-_data_sent"] = false;
+    }
     // check overall status
     if(!(status_tmp36 && status_dht && status_muon && status_publisher && status_sd)) {
         #if DEBUG == 1
@@ -152,29 +173,53 @@ void setup() {
 // ## LOOP ##
 // ##########
 void loop() {
-    delay(100);  // small delay to avoid busy wait
+    delay(LOOPPERIOD);  // small delay to avoid busy wait
+    bool sdwrite_status = false;
+    
+    publisher.mqttLoop(); // ensure MQTT client is running
+
+    String timestamp = intclk.getDate();
+
+    #if DEBUG == 1
+        Serial.println("loop: current internal RTC time is: " + timestamp);\
+        intclk.sync(publisher.getNTPUnix());  
+        Serial.println("loop: post-sync internal RTC time is: " + timestamp);
+    #endif
+
 
     // sync RTC DS1307 with NTP if needed
     // if RTC crashed, try reinitialize and sync
-    if (publisher.getRTCTimestamp() == "") {
-        #if DEBUG == 1 
-        Serial.println("loop: RTC DS1307 crashed, trying to reinitialize and sync with NTP.");
-        #endif
-        if(publisher.sync()) logMessage["rtc_reinitialized"] = true;
-        else logMessage["rtc_reinitialized"] = false;
-        sd.write(log_filename, logMessage.as<String>()); // log RTC reinit status to SD card
-        logMessage.clear();
-    }
+    // if (publisher.getRTCTimestamp() == "") {
+    //     #if DEBUG == 1 
+    //     Serial.println("loop: RTC DS1307 crashed, trying to reinitialize and sync with NTP.");
+    //     #endif
+    //     logMessage["id"] = DEVICE_ID;
+    //     logMessage["type"] = "log";
+    //     logMessage["timestamp"] = publisher.getRTCTimestamp(); // use compile time as timestamp for log message if RTC is not working
+    //     logMessage["message"] = "RTC DS1307 reinitialization attempt";
+        
+    //     if(publisher.sync()) {
+    //         logMessage["rtc_reinitialized"] = true;
+    //     }
+    //     else {
+    //         logMessage["rtc_reinitialized"] = false;
+    //     }
+
+    //     sdwrite_status = sd.write(log_filename, logMessage.as<String>()); // log RTC reinit status to SD card
+    //     logMessage["sdwrite_status"] = sdwrite_status;
+    //     publisher.send(logMessage); // send RTC reinit status message
+    //     logMessage.clear();
+    // }
     
     if(publisher.isRTCirqFlagSetMuon()) {
-        publisher.mqttLoop(); // ensure MQTT client is running
 
         #if DEBUG == 1 
         Serial.println("loop: RTC IRQ flag is set, sending muon sensor payload");
         #endif
 
-        String timestamp = publisher.getRTCTimestamp();
+        // String timestamp = publisher.getRTCTimestamp();
 
+        message["id"] = DEVICE_ID;
         message["type"] = "muon";
 
         noInterrupts();  // disable interrupts to read muon count safely
@@ -187,9 +232,18 @@ void loop() {
 
         publisher.clearRTCirqFlagMuon(); // clear RTC IRQ flag
 
+        sdwrite_status = sd.write(data_filename, message.as<String>()); // log muon data to SD card
         publisher.send(message);
-        sd.write(data_filename, message.as<String>()); // log muon data to SD card
         message.clear();
+
+        logMessage["id"] = DEVICE_ID;
+        logMessage["type"] = "log";
+        logMessage["timestamp"] = timestamp;
+        logMessage["message"] = "SD write status for muon data";
+        logMessage["sdwrite_status"] = sdwrite_status;
+        
+        publisher.send(logMessage); // send SD write status message
+        logMessage.clear();
     }
 
     if(publisher.isRTCirqFlagSetTemp()) {
@@ -198,7 +252,7 @@ void loop() {
         Serial.println("loop: RTC IRQ flag is set, sending temperature sensor payload");
         #endif
 
-        String timestamp = publisher.getRTCTimestamp();
+        // String timestamp = publisher.getRTCTimestamp();
 
         // read temperature from sensors
         dht22.temperature().getEvent(&event);
@@ -207,6 +261,7 @@ void loop() {
         float dht22HumidityPct = event.relative_humidity;
 
         // send temperature sensor payload
+        message["id"] = DEVICE_ID;
         message["type"] = "temp-hum";
         message["timestamp"] = timestamp;
         message["tmp36TempC"] = tmp36.readTemperatureC();
@@ -218,14 +273,30 @@ void loop() {
 
         publisher.clearRTCirqFlagTemp(); // clear RTC IRQ flag
 
+        sdwrite_status = sd.write(data_filename, message.as<String>()); // log temp data to SD card
+        // message["freeRam"] = freeRam(); // include free RAM in message for monitoring
         publisher.send(message);
-        sd.write(data_filename, message.as<String>()); // log temp data to SD card
         message.clear();
+        
+        logMessage["id"] = DEVICE_ID;
+        logMessage["type"] = "log";
+        logMessage["timestamp"] = timestamp;
+        logMessage["message"] = "SD write status for muon data";
+        logMessage["sdwrite_status"] = sdwrite_status;
+
+        int ntp = publisher.getNTPUnix();
+        intclk.sync(ntp);
+        timestamp = intclk.getDate();
+
+        logMessage["internal-rtc-updated"] = timestamp;
+
+        publisher.send(logMessage); // send SD write status message
+        logMessage.clear();
     }
 
     if(publisher.isRTCirqFlagSetDaily()) {
-        String sd_data = "";
 
+        logMessage["id"] = DEVICE_ID;
         logMessage["type"] = "log";
         logMessage["message"] = "Daily summary";
         
@@ -243,8 +314,6 @@ void loop() {
             #endif
             logMessage["rtc_resynced"] = false;
         }
-
-        logMessage["timestamp"] = publisher.getRTCTimestamp();
 
         #if DEBUG == 1 
         Serial.println("loop: Daily RTC IRQ flag is set, performing daily tasks");
@@ -294,12 +363,17 @@ void loop() {
 
         publisher.clearRTCirqFlagDaily(); // clear daily RTC IRQ flag
 
-        #if DEBUG == 1 
-        Serial.println("loop: Daily tasks done. time: " + publisher.getRTCTimestamp());
-        display_freeram();
-        #endif
+        timestamp = intclk.getDate();
 
-        sd.write(log_filename, logMessage.as<String>()); // log daily summary to SD card
+        #if DEBUG == 1 
+        Serial.println("loop: Daily tasks done. time: " + timestamp);
+        // display_freeram();
+        #endif
+        
+        sdwrite_status = sd.write(log_filename, logMessage.as<String>()); // log daily summary to SD card
+        // message["freeRam"] = freeRam(); // include free RAM in message for monitoring
+        logMessage["sdwrite_status"] = sdwrite_status;
+        
         publisher.send(logMessage); // send daily summary
         logMessage.clear();
     }
@@ -325,12 +399,13 @@ static bool retryInit(const char* name, std::function<bool()> initFn, uint8_t ma
     return false;
 }
 
-extern "C" char* sbrk(int incr);
-void display_freeram(){
-  Serial.print(F("- SRAM left: "));
-  Serial.println(freeRam());
-}
-int freeRam() {
-  char top;
-  return &top - reinterpret_cast<char*>(sbrk(0));
-}
+// Define standard C memory allocation function
+// extern "C" char* sbrk(int incr);
+
+// int freeRam() {
+//   // A local variable to pinpoint the current bottom of the stack
+//   char top; 
+  
+//   // The distance between the stack pointer and the top of the heap
+//   return &top - reinterpret_cast<char*>(sbrk(0));
+// }
